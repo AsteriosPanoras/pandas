@@ -5527,7 +5527,52 @@ class GroupBy(BaseGroupBy[NDFrameT]):
             if to_coerce:
                 shifted = shifted.astype(dict.fromkeys(to_coerce, "float32"))
 
-        return obj - shifted
+        result = obj - shifted
+
+        # shift() casts to float64 to hold the missing values, which rounds
+        # 64-bit integers beyond +/-2**53. Redo only the columns holding such
+        # values in integers; the others are already exact.
+        dtypes = [obj.dtype] if obj.ndim == 1 else obj.dtypes
+        positions = [
+            i
+            for i, dtype in enumerate(dtypes)
+            if isinstance(dtype, np.dtype)
+            and dtype.kind in "iu"
+            and dtype.itemsize == 8
+        ]
+        limit = 2**53
+        inexact = {}
+        for i in positions:
+            values = np.asarray(obj if obj.ndim == 1 else obj.iloc[:, i])
+            if len(values) and (
+                values.max() > limit
+                or (values.dtype.kind == "i" and values.min() < -limit)
+            ):
+                inexact[i] = values
+        if inexact:
+            ids = self._grouper.ids
+            indexer = np.zeros(len(ids), dtype=np.int64)
+            libgroupby.group_shift_indexer(indexer, ids, self._grouper.ngroups, periods)
+            missing = indexer == -1
+            if missing.any():
+                for i, values in inexact.items():
+                    previous = values[indexer]
+                    # Subtracting the smaller from the larger value as uint64
+                    # is exact and cannot overflow.
+                    current_u = values.astype(np.uint64)
+                    previous_u = previous.astype(np.uint64)
+                    diffs = np.where(
+                        values >= previous,
+                        (current_u - previous_u).astype(np.float64),
+                        -(previous_u - current_u).astype(np.float64),
+                    )
+                    diffs[missing] = np.nan
+                    if obj.ndim == 1:
+                        result.iloc[:] = diffs
+                    else:
+                        result.iloc[:, i] = diffs
+
+        return result
 
     @final
     def pct_change(
